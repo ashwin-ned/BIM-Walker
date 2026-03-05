@@ -16,8 +16,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_render_module(script_dir: Path):
-    module_path = script_dir / "render_ifc_step1.py"
-    spec = importlib.util.spec_from_file_location("render_ifc_step1_mod", module_path)
+    module_path = script_dir / "render_ifc.py"
+    spec = importlib.util.spec_from_file_location("render_ifc_mod", module_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to import {module_path}")
     module = importlib.util.module_from_spec(spec)

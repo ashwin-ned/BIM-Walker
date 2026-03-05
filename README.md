@@ -37,7 +37,7 @@ cd /mnt/data/home/anedung/projects/databim
 
 Render one IFC with fixed frame count:
 ```bash
-python scripts/render_ifc_step1.py \
+python scripts/render_ifc.py \
   --ifc data/BasicHouse.ifc \
   --out artifacts/step1/basichouse \
   --frames 500 \
@@ -49,7 +49,7 @@ python scripts/render_ifc_step1.py \
 
 Render with automatic frame count:
 ```bash
-python scripts/render_ifc_step1.py \
+python scripts/render_ifc.py \
   --ifc data/BasicHouse.ifc \
   --out artifacts/step1/basichouse_auto \
   --auto-frame-spacing-m 0.35 \
@@ -64,7 +64,7 @@ python scripts/postprocess_cleanup.py --out artifacts/step1/basichouse_auto
 ```
 
 ## Main CLI
-Script: `scripts/render_ifc_step1.py`
+Script: `scripts/render_ifc.py`
 
 Core options:
 - `--ifc`: input IFC path

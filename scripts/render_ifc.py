@@ -542,7 +542,7 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     ifc_path = Path(args.ifc).resolve()
     out_dir = Path(args.out).resolve()
-    script_path = root / "blender" / "ifc_step1_render.py"
+    script_path = root / "blender" / "render_ifc.py"
 
     if not ifc_path.exists():
         print(f"ERROR: IFC file not found: {ifc_path}", file=sys.stderr)
