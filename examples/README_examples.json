@@ -1,0 +1,22 @@
+{
+  "source": "artifacts/step1/basichouse_auto",
+  "frames": [
+    "000016",
+    "000135"
+  ],
+  "files": {
+    "rgb": [
+      "rgb_000016.png",
+      "rgb_000135.png"
+    ],
+    "depth_raw": [
+      "depth_raw_000016.png",
+      "depth_raw_000135.png"
+    ],
+    "depth_inferno": [
+      "depth_inferno_000016.png",
+      "depth_inferno_000135.png"
+    ],
+    "trajectory": "trajectory_topdown.svg"
+  }
+}

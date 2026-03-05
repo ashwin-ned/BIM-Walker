@@ -1,0 +1,25 @@
+# Generated outputs
+artifacts/
+cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+
+# Environments
+.venv/
+venv/
+.mamba/
+conda-meta/
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+
+# Blender temp
+*.blend1
