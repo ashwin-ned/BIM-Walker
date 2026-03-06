@@ -9,6 +9,7 @@ Output:
 - RGB frames
 - metric depth
 - camera poses
+- BIM point cloud (`.ply`)
 - run metadata
 
 This phase does not run DAAAM yet.
@@ -73,6 +74,9 @@ Core options:
 - `--auto-frame-spacing-m`: spacing target used by auto frame estimation
 - `--min-clearance-m`: clearance target during trajectory generation
 - `--trajectory-algorithm auto|semantic|occupancy|ellipse`: planner selection
+- `--export-pointcloud true|false`: export a colored scene point cloud (default `true`)
+- `--pointcloud-max-points`: cap point count in exported cloud
+- `--pointcloud-voxel-m`: voxel downsample size in meters (`0` disables)
 - `--output-cleanup true|false`: run post-cleanup (default `false`)
 - `--importer auto|bonsai|ifcgeom`: import strategy
 - `--color-mode class|object|none`: semantic coloring mode
@@ -85,6 +89,7 @@ Each run in `--out` writes:
 - `depth_exr/*.exr`
 - `depth_png16/*.png`
 - `pose/poses.txt`
+- `pointcloud/scene.ply`
 - `camera_info.json`
 - `frames.json`
 - `trajectory_topdown.svg` (top-down path, red-blue gradient encodes camera height)
@@ -135,7 +140,9 @@ All planners are post-processed with smoothing and clearance checks.
 Uses stable look-at orientation with global world up fixed to `+Z` to prevent upside-down roll flips.
 4. Rendering:
 Renders RGB PNG, depth EXR, normalized depth PNG16, and writes poses/intrinsics metadata.
-5. Cleanup (optional):
+5. Point Cloud:
+Samples IFC mesh surfaces and exports a colored point cloud as `pointcloud/scene.ply`.
+6. Cleanup (optional):
 Runs post-generation quality filtering and reindexes kept frames sequentially.
 
 ## Troubleshooting

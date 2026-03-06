@@ -89,6 +89,14 @@ def parse_args() -> argparse.Namespace:
         choices=["auto", "semantic", "occupancy", "ellipse"],
         help="Trajectory planner selection: semantic, occupancy, ellipse, or auto fallback chain",
     )
+    parser.add_argument(
+        "--export-pointcloud",
+        default="true",
+        choices=["true", "false"],
+        help="Export a colored point cloud (.ply) from IFC/BIM geometry",
+    )
+    parser.add_argument("--pointcloud-max-points", type=int, default=250000)
+    parser.add_argument("--pointcloud-voxel-m", type=float, default=0.03)
     return parser.parse_args(argv)
 
 
@@ -1203,25 +1211,203 @@ def normalize_slot_outputs(directory: Path, suffix: str) -> list[Path]:
     return out
 
 
+def _object_color_rgb255(obj: bpy.types.Object) -> tuple[int, int, int]:
+    default_rgb = _hashed_color(_base_name(obj.name))
+    default = (
+        int(round(default_rgb[0] * 255.0)),
+        int(round(default_rgb[1] * 255.0)),
+        int(round(default_rgb[2] * 255.0)),
+    )
+    if not hasattr(obj.data, "materials") or len(obj.data.materials) == 0:
+        return default
+    mat = obj.data.materials[0]
+    if mat is None:
+        return default
+
+    if getattr(mat, "use_nodes", False) and getattr(mat, "node_tree", None) is not None:
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf is not None and "Base Color" in bsdf.inputs:
+            c = bsdf.inputs["Base Color"].default_value
+            return (
+                int(round(min(1.0, max(0.0, float(c[0]))) * 255.0)),
+                int(round(min(1.0, max(0.0, float(c[1]))) * 255.0)),
+                int(round(min(1.0, max(0.0, float(c[2]))) * 255.0)),
+            )
+
+    c = getattr(mat, "diffuse_color", None)
+    if c is not None and len(c) >= 3:
+        return (
+            int(round(min(1.0, max(0.0, float(c[0]))) * 255.0)),
+            int(round(min(1.0, max(0.0, float(c[1]))) * 255.0)),
+            int(round(min(1.0, max(0.0, float(c[2]))) * 255.0)),
+        )
+    return default
+
+
+def _sample_point_on_triangle(
+    rng: random.Random,
+    a: mathutils.Vector,
+    b: mathutils.Vector,
+    c: mathutils.Vector,
+) -> tuple[float, float, float]:
+    u = rng.random()
+    v = rng.random()
+    if u + v > 1.0:
+        u = 1.0 - u
+        v = 1.0 - v
+    w = 1.0 - u - v
+    p = (a * u) + (b * v) + (c * w)
+    return (float(p.x), float(p.y), float(p.z))
+
+
+def export_scene_pointcloud_ply(
+    out_dir: Path,
+    max_points: int,
+    voxel_size_m: float,
+    seed: int,
+) -> dict[str, object]:
+    """Export IFC/BIM geometry as a colored point cloud (.ply)."""
+    target_points = max(1000, int(max_points))
+    voxel = max(0.0, float(voxel_size_m))
+    rng = random.Random(int(seed))
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    total_area = 0.0
+    tri_count = 0
+    mesh_obj_count = 0
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        eval_obj = obj.evaluated_get(depsgraph)
+        mesh = eval_obj.to_mesh()
+        if mesh is None:
+            continue
+        mesh.transform(obj.matrix_world)
+        mesh.calc_loop_triangles()
+        if mesh.loop_triangles:
+            mesh_obj_count += 1
+        verts = mesh.vertices
+        for tri in mesh.loop_triangles:
+            a = verts[tri.vertices[0]].co
+            b = verts[tri.vertices[1]].co
+            c = verts[tri.vertices[2]].co
+            total_area += 0.5 * float((b - a).cross(c - a).length)
+            tri_count += 1
+        eval_obj.to_mesh_clear()
+
+    if tri_count == 0 or total_area <= 1e-9:
+        raise RuntimeError("Point cloud export failed: no valid mesh triangles in scene")
+
+    density = float(target_points) / float(total_area)
+    sampled: list[tuple[float, float, float, int, int, int]] = []
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        color = _object_color_rgb255(obj)
+        eval_obj = obj.evaluated_get(depsgraph)
+        mesh = eval_obj.to_mesh()
+        if mesh is None:
+            continue
+        mesh.transform(obj.matrix_world)
+        mesh.calc_loop_triangles()
+        verts = mesh.vertices
+
+        for tri in mesh.loop_triangles:
+            a = verts[tri.vertices[0]].co.copy()
+            b = verts[tri.vertices[1]].co.copy()
+            c = verts[tri.vertices[2]].co.copy()
+            area = 0.5 * float((b - a).cross(c - a).length)
+            if area <= 1e-12:
+                continue
+            expected = area * density
+            count = int(expected)
+            frac = expected - count
+            if rng.random() < frac:
+                count += 1
+            for _ in range(count):
+                x, y, z = _sample_point_on_triangle(rng, a, b, c)
+                sampled.append((x, y, z, color[0], color[1], color[2]))
+
+        eval_obj.to_mesh_clear()
+
+    if not sampled:
+        raise RuntimeError("Point cloud export failed: no points sampled from scene")
+
+    if voxel > 0.0:
+        vox: dict[tuple[int, int, int], tuple[float, float, float, int, int, int]] = {}
+        for p in sampled:
+            k = (
+                int(math.floor(p[0] / voxel)),
+                int(math.floor(p[1] / voxel)),
+                int(math.floor(p[2] / voxel)),
+            )
+            if k not in vox:
+                vox[k] = p
+        points = list(vox.values())
+    else:
+        points = sampled
+
+    if len(points) > target_points:
+        keep = sorted(rng.sample(range(len(points)), target_points))
+        points = [points[i] for i in keep]
+
+    if not points:
+        raise RuntimeError("Point cloud export failed after downsampling")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ply_path = out_dir / "scene.ply"
+    with ply_path.open("w", encoding="utf-8") as f:
+        f.write("ply\n")
+        f.write("format ascii 1.0\n")
+        f.write(f"element vertex {len(points)}\n")
+        f.write("property float x\n")
+        f.write("property float y\n")
+        f.write("property float z\n")
+        f.write("property uchar red\n")
+        f.write("property uchar green\n")
+        f.write("property uchar blue\n")
+        f.write("end_header\n")
+        for x, y, z, r, g, b in points:
+            f.write(f"{x:.6f} {y:.6f} {z:.6f} {r} {g} {b}\n")
+
+    return {
+        "enabled": True,
+        "path": str(ply_path),
+        "points": int(len(points)),
+        "target_points": int(target_points),
+        "voxel_size_m": float(voxel),
+        "mesh_objects": int(mesh_obj_count),
+        "triangles": int(tri_count),
+        "surface_area_m2": float(total_area),
+    }
+
+
 def main() -> None:
     args = parse_args()
     if not args.ifc and not args.mesh:
         raise ValueError("One of --ifc or --mesh is required")
+    if int(args.pointcloud_max_points) < 1:
+        raise ValueError("--pointcloud-max-points must be >= 1")
+    if float(args.pointcloud_voxel_m) < 0.0:
+        raise ValueError("--pointcloud-voxel-m must be >= 0")
 
     out_dir = Path(args.out)
     rgb_dir = out_dir / "rgb"
     depth_exr_dir = out_dir / "depth_exr"
     depth_png16_dir = out_dir / "depth_png16"
     pose_dir = out_dir / "pose"
+    pointcloud_dir = out_dir / "pointcloud"
 
     rgb_dir.mkdir(parents=True, exist_ok=True)
     depth_exr_dir.mkdir(parents=True, exist_ok=True)
     depth_png16_dir.mkdir(parents=True, exist_ok=True)
     pose_dir.mkdir(parents=True, exist_ok=True)
+    pointcloud_dir.mkdir(parents=True, exist_ok=True)
     clear_directory_files(rgb_dir)
     clear_directory_files(depth_exr_dir)
     clear_directory_files(depth_png16_dir)
     clear_directory_files(pose_dir)
+    clear_directory_files(pointcloud_dir)
 
     clean_scene()
     import_mode = "mesh"
@@ -1237,6 +1423,15 @@ def main() -> None:
 
     labels = load_labels(args.labels)
     apply_semantic_materials(args.color_mode, labels)
+    pointcloud_enabled = str(args.export_pointcloud).lower() == "true"
+    pointcloud_meta: dict[str, object] = {"enabled": pointcloud_enabled}
+    if pointcloud_enabled:
+        pointcloud_meta = export_scene_pointcloud_ply(
+            pointcloud_dir,
+            max_points=int(args.pointcloud_max_points),
+            voxel_size_m=float(args.pointcloud_voxel_m),
+            seed=int(args.seed),
+        )
     bounds = compute_bounds()
     bvh = build_scene_bvh()
     vertex_sample = sample_scene_vertices(args.seed)
@@ -1420,6 +1615,7 @@ def main() -> None:
                 "depth_exr_dir": str(depth_exr_dir),
                 "depth_png16_dir": str(depth_png16_dir),
                 "pose_file": str(poses_txt),
+                "pointcloud": pointcloud_meta,
                 "trajectory_plot": str(plot_path),
                 "bounds": {
                     "min_xyz": list(bounds.min_xyz),

@@ -68,6 +68,24 @@ def parse_args() -> argparse.Namespace:
         choices=["true", "false"],
         help="Run post-generation cleanup/reindex pass (default: false)",
     )
+    p.add_argument(
+        "--export-pointcloud",
+        default="true",
+        choices=["true", "false"],
+        help="Export a colored BIM point cloud (.ply) from IFC geometry (default: true)",
+    )
+    p.add_argument(
+        "--pointcloud-max-points",
+        type=int,
+        default=250000,
+        help="Maximum number of points in exported point cloud",
+    )
+    p.add_argument(
+        "--pointcloud-voxel-m",
+        type=float,
+        default=0.03,
+        help="Optional voxel downsample size in meters (0 disables)",
+    )
     return p.parse_args()
 
 
@@ -132,6 +150,12 @@ def build_blender_cmd(
         str(args.min_clearance_m),
         "--trajectory-algorithm",
         str(args.trajectory_algorithm),
+        "--export-pointcloud",
+        str(args.export_pointcloud),
+        "--pointcloud-max-points",
+        str(args.pointcloud_max_points),
+        "--pointcloud-voxel-m",
+        str(args.pointcloud_voxel_m),
     ]
 
     if args.frames is not None:
