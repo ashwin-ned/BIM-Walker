@@ -16,7 +16,7 @@ This phase does not run DAAAM yet.
 ## Phase 1 Pipeline
 1. Load IFC (Bonsai path first, IFC geometry fallback otherwise).
 2. Build scene geometry and bounds in Blender.
-3. Generate camera trajectory.
+3. Generate camera trajectory (`auto`: semantic -> occupancy -> ellipse fallback).
 4. Smooth trajectory and enforce global `+Z` up orientation.
 5. Render RGB + depth + poses.
 6. Optionally run output cleanup (`--output-cleanup true`) to remove low-value frames and reindex outputs.
@@ -72,6 +72,7 @@ Core options:
 - `--frames`: fixed frame count; omit for auto-estimation
 - `--auto-frame-spacing-m`: spacing target used by auto frame estimation
 - `--min-clearance-m`: clearance target during trajectory generation
+- `--trajectory-algorithm auto|semantic|occupancy|ellipse`: planner selection
 - `--output-cleanup true|false`: run post-cleanup (default `false`)
 - `--importer auto|bonsai|ifcgeom`: import strategy
 - `--color-mode class|object|none`: semantic coloring mode
@@ -128,7 +129,8 @@ Top-down trajectory (`red -> blue` color gradient indicates camera elevation hig
 1. Import:
 `auto` tries Bonsai IFC import first. If unavailable, pipeline falls back to IFC -> OBJ via `ifcopenshell` geometry export.
 2. Trajectory:
-Generates a closed-loop path from scene bounds, smooths it, then enforces clearance and forward obstacle checks.
+`auto` first tries IFC semantics (`IfcSpace`/`IfcDoor` style waypoints), then occupancy-grid free-space coverage, and finally ellipse fallback.
+All planners are post-processed with smoothing and clearance checks.
 3. Camera:
 Uses stable look-at orientation with global world up fixed to `+Z` to prevent upside-down roll flips.
 4. Rendering:
@@ -145,6 +147,8 @@ Use `--importer ifcgeom`.
 Increase `--min-clearance-m` and enable `--output-cleanup true`.
 4. Inverted or unstable views:
 Try the other axis convention with `--ifcgeom-up-axis y|z`.
+5. Force a specific planner:
+Use `--trajectory-algorithm semantic|occupancy|ellipse` (or leave default `auto`).
 
 ## Phase 2 TODO (DAAAM Integration)
 1. Define stable dataset adapter from Phase 1 outputs to DAAAM expected inputs.

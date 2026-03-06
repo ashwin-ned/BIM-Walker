@@ -37,6 +37,12 @@ def parse_args() -> argparse.Namespace:
         default=0.8,
         help="Minimum camera-to-geometry clearance target in meters",
     )
+    p.add_argument(
+        "--trajectory-algorithm",
+        default="auto",
+        choices=["auto", "semantic", "occupancy", "ellipse"],
+        help="Trajectory planner: semantic (IfcSpace/IfcDoor), occupancy (geometry grid), ellipse (legacy), or auto",
+    )
     p.add_argument("--blender", default="blender", help="Blender binary path")
     p.add_argument(
         "--importer",
@@ -124,6 +130,8 @@ def build_blender_cmd(
         str(args.auto_frame_spacing_m),
         "--min-clearance-m",
         str(args.min_clearance_m),
+        "--trajectory-algorithm",
+        str(args.trajectory_algorithm),
     ]
 
     if args.frames is not None:

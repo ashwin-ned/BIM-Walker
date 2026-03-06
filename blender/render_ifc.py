@@ -12,6 +12,7 @@ import colorsys
 import json
 import math
 import os
+import random
 import sys
 from dataclasses import dataclass
 from hashlib import md5
@@ -36,6 +37,16 @@ class Bounds:
     @property
     def size(self) -> tuple[float, float, float]:
         return tuple(max(1e-3, b - a) for a, b in zip(self.min_xyz, self.max_xyz))
+
+
+@dataclass
+class SemanticObject:
+    guid: str
+    ifc_class: str
+    name: str
+    center: tuple[float, float, float]
+    min_xyz: tuple[float, float, float]
+    max_xyz: tuple[float, float, float]
 
 
 def parse_args() -> argparse.Namespace:
@@ -72,6 +83,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--auto-frame-spacing-m", type=float, default=0.35)
     parser.add_argument("--min-clearance-m", type=float, default=0.8)
+    parser.add_argument(
+        "--trajectory-algorithm",
+        default="auto",
+        choices=["auto", "semantic", "occupancy", "ellipse"],
+        help="Trajectory planner selection: semantic, occupancy, ellipse, or auto fallback chain",
+    )
     return parser.parse_args(argv)
 
 
@@ -287,6 +304,431 @@ def compute_bounds() -> Bounds:
         raise RuntimeError("No mesh objects found after IFC import")
 
     return Bounds((min_x, min_y, min_z), (max_x, max_y, max_z))
+
+
+def _quantile_sorted(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    qq = min(1.0, max(0.0, float(q)))
+    idx = int(round(qq * (len(values) - 1)))
+    return float(values[idx])
+
+
+def bounds_from_points(points: list[tuple[float, float, float]]) -> Bounds:
+    if not points:
+        return compute_bounds()
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    zs = [p[2] for p in points]
+    return Bounds((min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs)))
+
+
+def sample_scene_vertices(seed: int, max_points: int = 240000) -> list[tuple[float, float, float]]:
+    """Reservoir-sample world-space mesh vertices for robust bounds/planning."""
+    rng = random.Random(int(seed))
+    points: list[tuple[float, float, float]] = []
+    seen = 0
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        eval_obj = obj.evaluated_get(depsgraph)
+        mesh = eval_obj.to_mesh()
+        if mesh is None:
+            continue
+        mesh.transform(obj.matrix_world)
+
+        for v in mesh.vertices:
+            seen += 1
+            p = (float(v.co.x), float(v.co.y), float(v.co.z))
+            if len(points) < max_points:
+                points.append(p)
+            else:
+                j = rng.randint(1, seen)
+                if j <= max_points:
+                    points[j - 1] = p
+
+        eval_obj.to_mesh_clear()
+
+    return points
+
+
+def compute_trimmed_bounds(points: list[tuple[float, float, float]], trim: float = 0.01) -> Bounds:
+    if not points:
+        return compute_bounds()
+    t = min(0.2, max(0.0, float(trim)))
+    xs = sorted(p[0] for p in points)
+    ys = sorted(p[1] for p in points)
+    zs = sorted(p[2] for p in points)
+    lo = t
+    hi = 1.0 - t
+    min_xyz = (_quantile_sorted(xs, lo), _quantile_sorted(ys, lo), _quantile_sorted(zs, lo))
+    max_xyz = (_quantile_sorted(xs, hi), _quantile_sorted(ys, hi), _quantile_sorted(zs, hi))
+    return Bounds(min_xyz, max_xyz)
+
+
+def infer_ifc_class_from_name(name: str) -> str:
+    low = name.lower()
+    for token in (
+        "ifcspace",
+        "ifcdoor",
+        "ifcopeningelement",
+        "ifcstair",
+        "ifcslab",
+        "ifcwall",
+        "ifcwallstandardcase",
+        "ifcfurnishingelement",
+    ):
+        if token in low:
+            return token
+    return ""
+
+
+def collect_semantic_objects(labels: dict[str, dict]) -> list[SemanticObject]:
+    out: list[SemanticObject] = []
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH":
+            continue
+        key = _base_name(obj.name)
+        label = labels.get(key, labels.get(obj.name, {}))
+        ifc_class = str(label.get("ifc_class", "") or infer_ifc_class_from_name(obj.name))
+        name = str(label.get("name", "") or obj.name)
+        corners = [obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box]
+        min_xyz = (
+            float(min(c.x for c in corners)),
+            float(min(c.y for c in corners)),
+            float(min(c.z for c in corners)),
+        )
+        max_xyz = (
+            float(max(c.x for c in corners)),
+            float(max(c.y for c in corners)),
+            float(max(c.z for c in corners)),
+        )
+        center = (
+            0.5 * (min_xyz[0] + max_xyz[0]),
+            0.5 * (min_xyz[1] + max_xyz[1]),
+            0.5 * (min_xyz[2] + max_xyz[2]),
+        )
+        out.append(
+            SemanticObject(
+                guid=key,
+                ifc_class=ifc_class,
+                name=name,
+                center=center,
+                min_xyz=min_xyz,
+                max_xyz=max_xyz,
+            )
+        )
+    return out
+
+
+def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def _nearest_neighbor_order(
+    points: list[tuple[float, float, float]],
+    start: tuple[float, float, float] | None = None,
+) -> list[tuple[float, float, float]]:
+    if not points:
+        return []
+    remaining = set(range(len(points)))
+    if start is None:
+        cur = min(remaining, key=lambda i: (points[i][0], points[i][1], points[i][2]))
+    else:
+        cur = min(remaining, key=lambda i: _dist3(points[i], start))
+    order: list[tuple[float, float, float]] = []
+    while remaining:
+        remaining.remove(cur)
+        order.append(points[cur])
+        if not remaining:
+            break
+        cur = min(remaining, key=lambda i: _dist3(points[cur], points[i]))
+    return order
+
+
+def _camera_height_for_object(obj: SemanticObject) -> float:
+    z0 = float(obj.min_xyz[2]) + 1.6
+    z_hi = float(obj.max_xyz[2]) - 0.35
+    if z_hi <= z0:
+        return float(obj.center[2])
+    return min(max(z0, float(obj.center[2])), z_hi)
+
+
+def _within_xy(bounds: Bounds, p: tuple[float, float, float], margin_scale: float = 0.05) -> bool:
+    sx, sy, _ = bounds.size
+    mx = margin_scale * sx
+    my = margin_scale * sy
+    return (
+        (bounds.min_xyz[0] - mx) <= p[0] <= (bounds.max_xyz[0] + mx)
+        and (bounds.min_xyz[1] - my) <= p[1] <= (bounds.max_xyz[1] + my)
+    )
+
+
+def plan_semantic_trajectory(
+    labels: dict[str, dict],
+    planning_bounds: Bounds,
+) -> tuple[list[tuple[float, float, float]], str]:
+    """Option 1: IFC-semantic path via IfcSpace/IfcDoor-like elements."""
+    objs = collect_semantic_objects(labels)
+    spaces = [
+        o
+        for o in objs
+        if o.ifc_class.lower() in {"ifcspace", "ifczone"}
+        and _within_xy(planning_bounds, o.center)
+    ]
+    doors = [
+        o
+        for o in objs
+        if o.ifc_class.lower() in {"ifcdoor", "ifcopeningelement"}
+        and _within_xy(planning_bounds, o.center)
+    ]
+
+    if len(spaces) < 2 and len(doors) < 4:
+        return [], f"insufficient semantic anchors spaces={len(spaces)} doors={len(doors)}"
+
+    # Build room waypoints grouped by floor-like z bins. If spaces are sparse,
+    # fall back to doorway waypoints to keep semantic mode usable.
+    floor_bins: dict[int, list[tuple[float, float, float]]] = {}
+    anchors: list[SemanticObject] = spaces if len(spaces) >= 2 else doors
+    for s in anchors:
+        z = _camera_height_for_object(s)
+        pt = (float(s.center[0]), float(s.center[1]), z)
+        floor_key = int(round(z / 3.3))
+        floor_bins.setdefault(floor_key, []).append(pt)
+
+    if not floor_bins:
+        return [], "semantic grouping produced no floor bins"
+
+    floor_order = sorted(floor_bins.keys(), key=lambda k: sum(p[2] for p in floor_bins[k]) / max(1, len(floor_bins[k])))
+    route: list[tuple[float, float, float]] = []
+    prev: tuple[float, float, float] | None = None
+    for fk in floor_order:
+        ordered = _nearest_neighbor_order(floor_bins[fk], start=prev)
+        if ordered:
+            route.extend(ordered)
+            prev = ordered[-1]
+
+    if len(route) < 2:
+        return [], f"semantic route too short ({len(route)})"
+
+    # Insert doorway waypoints between spaces when useful.
+    door_pts = [(float(d.center[0]), float(d.center[1]), _camera_height_for_object(d)) for d in doors]
+    if door_pts:
+        enriched: list[tuple[float, float, float]] = []
+        for i, a in enumerate(route):
+            enriched.append(a)
+            if i >= len(route) - 1:
+                continue
+            b = route[i + 1]
+            direct = _dist3(a, b)
+            best_door = None
+            best_score = float("inf")
+            for d in door_pts:
+                if abs(d[2] - 0.5 * (a[2] + b[2])) > 3.2:
+                    continue
+                s = _dist3(a, d) + _dist3(d, b)
+                if s < best_score:
+                    best_score = s
+                    best_door = d
+            if best_door is not None and best_score < direct * 1.35 and best_score < 28.0:
+                enriched.append(best_door)
+        route = enriched
+
+    # Densify if semantic anchors are sparse so downstream smoothing/resampling
+    # has enough structure to follow.
+    while len(route) < 6:
+        nxt: list[tuple[float, float, float]] = []
+        for i in range(len(route)):
+            a = route[i]
+            b = route[(i + 1) % len(route)]
+            mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]))
+            nxt.append(a)
+            nxt.append(mid)
+        route = nxt
+
+    return route, "ok"
+
+
+def _free_grid_for_height(
+    bvh: BVHTree | None,
+    bounds: Bounds,
+    z_cam: float,
+    min_clearance_m: float,
+) -> tuple[set[tuple[int, int]], tuple[float, float, float, int, int]]:
+    sx, sy, _ = bounds.size
+    step = max(0.5, min(1.0, 0.9 * float(min_clearance_m)))
+    margin = max(0.6, 0.8 * float(min_clearance_m))
+    x_lo = bounds.min_xyz[0] + margin
+    x_hi = bounds.max_xyz[0] - margin
+    y_lo = bounds.min_xyz[1] + margin
+    y_hi = bounds.max_xyz[1] - margin
+    if x_hi <= x_lo:
+        x_lo, x_hi = bounds.min_xyz[0], bounds.max_xyz[0]
+    if y_hi <= y_lo:
+        y_lo, y_hi = bounds.min_xyz[1], bounds.max_xyz[1]
+    nx = max(4, min(320, int((x_hi - x_lo) / step) + 1))
+    ny = max(4, min(320, int((y_hi - y_lo) / step) + 1))
+    if nx <= 1 or ny <= 1:
+        return set(), (x_lo, y_lo, step, nx, ny)
+
+    dirs = [
+        mathutils.Vector((1.0, 0.0, 0.0)),
+        mathutils.Vector((-1.0, 0.0, 0.0)),
+        mathutils.Vector((0.0, 1.0, 0.0)),
+        mathutils.Vector((0.0, -1.0, 0.0)),
+        mathutils.Vector((0.7, 0.7, 0.0)),
+        mathutils.Vector((-0.7, 0.7, 0.0)),
+        mathutils.Vector((0.7, -0.7, 0.0)),
+        mathutils.Vector((-0.7, -0.7, 0.0)),
+    ]
+    free: set[tuple[int, int]] = set()
+    for iy in range(ny):
+        y = y_lo + iy * step
+        for ix in range(nx):
+            x = x_lo + ix * step
+            p = mathutils.Vector((x, y, z_cam))
+            d, _ = nearest_distance(bvh, p)
+            if d < min_clearance_m:
+                continue
+
+            down = forward_hit_distance(bvh, p + mathutils.Vector((0.0, 0.0, 0.5)), mathutils.Vector((0.0, 0.0, -1.0)), 4.2)
+            if not (0.2 <= down <= 3.2):
+                continue
+
+            near_hits = 0
+            for dv in dirs:
+                fd = forward_hit_distance(bvh, p, dv, 12.0)
+                if fd < 10.0:
+                    near_hits += 1
+            if near_hits < 2:
+                continue
+
+            free.add((ix, iy))
+
+    return free, (x_lo, y_lo, step, nx, ny)
+
+
+def _largest_component(free: set[tuple[int, int]]) -> set[tuple[int, int]]:
+    if not free:
+        return set()
+    seen: set[tuple[int, int]] = set()
+    best: set[tuple[int, int]] = set()
+
+    neigh = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+    for start in free:
+        if start in seen:
+            continue
+        stack = [start]
+        comp: set[tuple[int, int]] = set()
+        seen.add(start)
+        while stack:
+            u = stack.pop()
+            comp.add(u)
+            ux, uy = u
+            for dx, dy in neigh:
+                v = (ux + dx, uy + dy)
+                if v in free and v not in seen:
+                    seen.add(v)
+                    stack.append(v)
+        if len(comp) > len(best):
+            best = comp
+    return best
+
+
+def _coverage_walk(component: set[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not component:
+        return []
+    start = min(component, key=lambda p: (p[1], p[0]))
+    neigh_order = [(-1, 0), (0, 1), (1, 0), (0, -1), (-1, -1), (1, -1), (1, 1), (-1, 1)]
+
+    def neighbors(u: tuple[int, int]) -> list[tuple[int, int]]:
+        ux, uy = u
+        out: list[tuple[int, int]] = []
+        for dx, dy in neigh_order:
+            v = (ux + dx, uy + dy)
+            if v in component:
+                out.append(v)
+        return out
+
+    visited: set[tuple[int, int]] = {start}
+    walk: list[tuple[int, int]] = [start]
+    stack: list[tuple[tuple[int, int], list[tuple[int, int]], int]] = [(start, neighbors(start), 0)]
+    while stack:
+        node, nbs, idx = stack[-1]
+        if idx >= len(nbs):
+            stack.pop()
+            if stack:
+                walk.append(stack[-1][0])
+            continue
+        nxt = nbs[idx]
+        stack[-1] = (node, nbs, idx + 1)
+        if nxt in visited:
+            continue
+        visited.add(nxt)
+        walk.append(nxt)
+        stack.append((nxt, neighbors(nxt), 0))
+    return walk
+
+
+def plan_occupancy_trajectory(
+    bvh: BVHTree | None,
+    planning_bounds: Bounds,
+    vertex_sample: list[tuple[float, float, float]],
+    min_clearance_m: float,
+) -> tuple[list[tuple[float, float, float]], str]:
+    """Option 2: occupancy-grid free-space coverage with collision avoidance."""
+    if not vertex_sample:
+        return [], "empty vertex sample"
+    zs = sorted(p[2] for p in vertex_sample)
+    z_lo = _quantile_sorted(zs, 0.02)
+    z_mid = _quantile_sorted(zs, 0.5)
+    cand = [
+        z_lo + 1.6,
+        _quantile_sorted(zs, 0.08) + 1.6,
+        _quantile_sorted(zs, 0.15) + 1.6,
+        z_mid,
+        z_mid + 0.8,
+    ]
+    z_min = planning_bounds.min_xyz[2] + 0.8
+    z_max = planning_bounds.max_xyz[2] - 0.35
+    z_candidates: list[float] = []
+    for z in cand:
+        zz = min(max(z, z_min), z_max)
+        if not z_candidates or abs(zz - z_candidates[-1]) > 0.2:
+            z_candidates.append(zz)
+
+    best_component: set[tuple[int, int]] = set()
+    best_meta: tuple[float, float, float, int, int] = (0.0, 0.0, 1.0, 0, 0)
+    best_z = z_candidates[0] if z_candidates else z_mid
+    for z in z_candidates:
+        free, meta = _free_grid_for_height(bvh, planning_bounds, z, min_clearance_m)
+        comp = _largest_component(free)
+        if len(comp) > len(best_component):
+            best_component = comp
+            best_meta = meta
+            best_z = z
+
+    if len(best_component) < 18:
+        return [], f"occupancy free component too small ({len(best_component)})"
+
+    walk_idx = _coverage_walk(best_component)
+    if len(walk_idx) < 6:
+        return [], f"occupancy walk too short ({len(walk_idx)})"
+
+    x_lo, y_lo, step, _nx, _ny = best_meta
+    out: list[tuple[float, float, float]] = []
+    for i, (ix, iy) in enumerate(walk_idx):
+        x = x_lo + ix * step
+        y = y_lo + iy * step
+        z = best_z + 0.12 * math.sin(2.0 * math.pi * i / max(1, len(walk_idx)))
+        p = (float(x), float(y), float(z))
+        if not out or _dist3(out[-1], p) > 1e-6:
+            out.append(p)
+    if len(out) < 6:
+        return [], "occupancy output collapsed after dedup"
+    return out, "ok"
 
 
 def build_scene_bvh() -> BVHTree | None:
@@ -797,15 +1239,63 @@ def main() -> None:
     apply_semantic_materials(args.color_mode, labels)
     bounds = compute_bounds()
     bvh = build_scene_bvh()
+    vertex_sample = sample_scene_vertices(args.seed)
+    planning_bounds = compute_trimmed_bounds(vertex_sample, trim=0.01) if vertex_sample else bounds
 
-    setup_world_and_lights(bounds)
+    setup_world_and_lights(planning_bounds)
     cam = setup_camera(args.width, args.height, args.fov_deg, args.near, args.far)
     setup_depth_compositor(depth_exr_dir, depth_png16_dir, args.near, args.far)
 
-    base_count = max(120, min(960, int(round(max(bounds.size[0], bounds.size[1]) * 10.0))))
-    base_trajectory = generate_trajectory(bounds, base_count, args.seed)
+    trajectory_algorithm_requested = str(args.trajectory_algorithm).lower()
+    trajectory_algorithm_used = trajectory_algorithm_requested
+    trajectory_fallbacks: list[str] = []
+    base_trajectory: list[tuple[float, float, float]] = []
+
+    if trajectory_algorithm_requested == "auto":
+        sem_traj, sem_reason = plan_semantic_trajectory(labels, planning_bounds)
+        if sem_traj:
+            base_trajectory = sem_traj
+            trajectory_algorithm_used = "semantic"
+        else:
+            trajectory_fallbacks.append(f"semantic:{sem_reason}")
+
+        if not base_trajectory:
+            occ_traj, occ_reason = plan_occupancy_trajectory(
+                bvh, planning_bounds, vertex_sample, args.min_clearance_m
+            )
+            if occ_traj:
+                base_trajectory = occ_traj
+                trajectory_algorithm_used = "occupancy"
+            else:
+                trajectory_fallbacks.append(f"occupancy:{occ_reason}")
+
+        if not base_trajectory:
+            trajectory_algorithm_used = "ellipse"
+            trajectory_fallbacks.append("ellipse:legacy_fallback")
+
+    if trajectory_algorithm_requested == "semantic":
+        sem_traj, sem_reason = plan_semantic_trajectory(labels, planning_bounds)
+        if not sem_traj:
+            raise RuntimeError(f"semantic trajectory failed: {sem_reason}")
+        base_trajectory = sem_traj
+        trajectory_algorithm_used = "semantic"
+
+    if trajectory_algorithm_requested == "occupancy":
+        occ_traj, occ_reason = plan_occupancy_trajectory(
+            bvh, planning_bounds, vertex_sample, args.min_clearance_m
+        )
+        if not occ_traj:
+            raise RuntimeError(f"occupancy trajectory failed: {occ_reason}")
+        base_trajectory = occ_traj
+        trajectory_algorithm_used = "occupancy"
+
+    if trajectory_algorithm_requested == "ellipse" or not base_trajectory:
+        base_count = max(120, min(960, int(round(max(planning_bounds.size[0], planning_bounds.size[1]) * 10.0))))
+        base_trajectory = generate_trajectory(planning_bounds, base_count, args.seed)
+        trajectory_algorithm_used = "ellipse"
+
     base_trajectory, clearance_observed_base_m = enforce_min_clearance(
-        base_trajectory, bounds, bounds.center, bvh, args.min_clearance_m
+        base_trajectory, planning_bounds, planning_bounds.center, bvh, args.min_clearance_m
     )
     path_length_m = trajectory_length(base_trajectory)
     auto_frames = args.frames <= 0
@@ -813,20 +1303,33 @@ def main() -> None:
     trajectory = resample_closed(base_trajectory, frame_count)
     trajectory = smooth_closed_trajectory(trajectory, passes=2, beta=0.22)
     trajectory, clearance_observed_final_m = enforce_min_clearance(
-        trajectory, bounds, bounds.center, bvh, args.min_clearance_m
+        trajectory, planning_bounds, planning_bounds.center, bvh, args.min_clearance_m
     )
     trajectory = smooth_closed_trajectory(trajectory, passes=1, beta=0.15)
     trajectory, clearance_observed_postsmooth_m = enforce_min_clearance(
-        trajectory, bounds, bounds.center, bvh, args.min_clearance_m
+        trajectory, planning_bounds, planning_bounds.center, bvh, args.min_clearance_m
     )
     clearance_observed_m = min(clearance_observed_base_m, clearance_observed_final_m, clearance_observed_postsmooth_m)
 
     plot_path = out_dir / "trajectory_topdown.svg"
-    write_trajectory_plot(plot_path, trajectory, bounds)
+    traj_bounds = bounds_from_points(trajectory)
+    plot_bounds = Bounds(
+        (
+            min(traj_bounds.min_xyz[0], planning_bounds.min_xyz[0]),
+            min(traj_bounds.min_xyz[1], planning_bounds.min_xyz[1]),
+            min(traj_bounds.min_xyz[2], planning_bounds.min_xyz[2]),
+        ),
+        (
+            max(traj_bounds.max_xyz[0], planning_bounds.max_xyz[0]),
+            max(traj_bounds.max_xyz[1], planning_bounds.max_xyz[1]),
+            max(traj_bounds.max_xyz[2], planning_bounds.max_xyz[2]),
+        ),
+    )
+    write_trajectory_plot(plot_path, trajectory, plot_bounds)
 
-    center = mathutils.Vector(bounds.center)
     world_up = mathutils.Vector((0.0, 0.0, 1.0))
     prev_right: mathutils.Vector | None = None
+    look_ahead = max(1, min(8, frame_count // 24))
 
     poses_txt = pose_dir / "poses.txt"
     frames_json: list[dict] = []
@@ -839,7 +1342,8 @@ def main() -> None:
 
             cam.location = xyz
             cam.rotation_mode = "QUATERNION"
-            quat, prev_right = look_at_stable(cam.location.copy(), center, world_up, prev_right=prev_right)
+            target = mathutils.Vector(trajectory[(i + look_ahead) % frame_count])
+            quat, prev_right = look_at_stable(cam.location.copy(), target, world_up, prev_right=prev_right)
             cam.rotation_quaternion = quat
 
             # Nudge camera if immediate forward obstacle is too close.
@@ -849,7 +1353,7 @@ def main() -> None:
             if front_d < target_front_clearance:
                 push = target_front_clearance - front_d + 0.05
                 cam.location -= forward * push
-                quat, prev_right = look_at_stable(cam.location.copy(), center, world_up, prev_right=prev_right)
+                quat, prev_right = look_at_stable(cam.location.copy(), target, world_up, prev_right=prev_right)
                 cam.rotation_quaternion = quat
                 forward = (cam.matrix_world.to_quaternion() @ mathutils.Vector((0.0, 0.0, -1.0))).normalized()
                 front_d = forward_hit_distance(bvh, cam.location.copy(), forward, args.far)
@@ -928,10 +1432,19 @@ def main() -> None:
                 "color_mode": args.color_mode,
                 "labels_count": len(labels),
                 "mesh_up_axis": args.mesh_up_axis,
+                "trajectory_algorithm_requested": trajectory_algorithm_requested,
+                "trajectory_algorithm_used": trajectory_algorithm_used,
+                "trajectory_fallbacks": trajectory_fallbacks,
                 "trajectory_smoothing": {
                     "enabled": True,
                     "passes": [2, 1],
                     "beta": [0.22, 0.15],
+                },
+                "planning_bounds": {
+                    "min_xyz": list(planning_bounds.min_xyz),
+                    "max_xyz": list(planning_bounds.max_xyz),
+                    "center": list(planning_bounds.center),
+                    "size": list(planning_bounds.size),
                 },
             },
             indent=2,
